@@ -1,0 +1,286 @@
+---
+# One DEPLOY_SUITE=full Netris install, then the whole e2e inventory:
+# TEST_SUITE=full plus the three networking suites that test-full excludes
+# (networking/vmaas, networking/bmaas, networking/caas each have their own
+# target, so test-full ignores the directories).
+#
+# Unlike the per-suite e2e-*-netris-full-install workflows, this one targets a
+# persistent self-hosted lab host rather than an ephemeral EC2 runner, so it
+# has no provision/teardown jobs and no secret-staging step: the lab keeps
+# infra/netris/config and /root/pull-secret in place between runs.
+name: E2E Netris Full Regression
+
+on:
+  schedule:
+    # 01:00 UTC, offset from the per-suite netris crons.
+    - cron: "0 1 * * *"
+  workflow_dispatch:
+    inputs:
+      runner-label:
+        description: "Self-hosted label of the persistent Netris lab host."
+        required: true
+        type: string
+      osac-repo:
+        description: "GitHub repo (owner/name) of the OSAC monorepo."
+        required: false
+        type: string
+        default: "osac-project/osac"
+      osac-branch:
+        description: "Branch/ref of the OSAC monorepo."
+        required: false
+        type: string
+        default: "main"
+      test-filter:
+        description: "pytest -k filter applied to the full suite (optional)."
+        required: false
+        type: string
+        default: ""
+      extra-test-targets:
+        description: >-
+          Space-separated make targets run after the full suite, for the
+          directories test-full ignores. Empty runs none.
+        required: false
+        type: string
+        default: "vmaas bmaas caas-networking"
+      dns-server:
+        description: >-
+          Resolver the lab hands to OCP and k3s. The default suits runners with
+          public DNS; on-premise hosts that block it must pass a reachable one.
+        required: false
+        type: string
+        default: "8.8.8.8"
+      reuse-lab:
+        description: >-
+          Skip setup-infra/deploy-infra/deploy-ocp/deploy-osac and test the lab
+          already on the host. Use only for a re-test of an unchanged build.
+        required: false
+        type: boolean
+        default: false
+      test-timeout-minutes:
+        description: "Timeout for the full-suite step."
+        required: false
+        type: number
+        default: 600
+
+concurrency:
+  # The lab host holds one lab at a time; never run two against it.
+  group: e2e-netris-full-regression-${{ inputs.runner-label || vars.NETRIS_LAB_RUNNER_LABEL }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    runs-on: ${{ inputs.runner-label || vars.NETRIS_LAB_RUNNER_LABEL }}
+    timeout-minutes: 1080
+    permissions:
+      contents: read
+    env:
+      ANSIBLE_LOG_PATH: ${{ github.workspace }}/infra/netris/logs/lab/ansible.log
+      DEPLOY_SUITE: full
+      OSAC_REPO: ${{ inputs.osac-repo || 'osac-project/osac' }}
+      OSAC_BRANCH: ${{ inputs.osac-branch || 'main' }}
+      DNS_SERVER: ${{ inputs.dns-server || '8.8.8.8' }}
+      REUSE_LAB: ${{ inputs.reuse-lab || false }}
+      TEST_FILTER: ${{ inputs.test-filter || '' }}
+      EXTRA_TEST_TARGETS: ${{ inputs.extra-test-targets || 'vmaas bmaas caas-networking' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Prepare Netris diagnostic log directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p infra/netris/logs/lab reports
+          {
+            printf 'repository=%s\n' "${GITHUB_REPOSITORY}"
+            printf 'workflow=%s\n' "${GITHUB_WORKFLOW}"
+            printf 'run_id=%s\nrun_attempt=%s\n' "${GITHUB_RUN_ID}" "${GITHUB_RUN_ATTEMPT}"
+          } > infra/netris/logs/lab/run-metadata.txt
+
+      - name: Check the persistent lab credentials are in place
+        shell: bash
+        run: |
+          set -euo pipefail
+          # This workflow does not stage secrets: a persistent lab host keeps
+          # them between runs. Fail here rather than deep inside Ansible.
+          missing=0
+          for f in infra/netris/config infra/netris/license.key /root/pull-secret; do
+            if [[ ! -s "$f" ]]; then
+              echo "::error::Missing or empty required lab file: $f"
+              missing=1
+            fi
+          done
+          if [[ "$missing" -ne 0 ]]; then
+            echo "::error::Provision the lab host once, then re-run. See infra/netris/README.md."
+            exit 1
+          fi
+          # Never let a world-readable credential survive a run.
+          chmod 600 infra/netris/config infra/netris/license.key /root/pull-secret
+
+      - name: Build deployment overrides
+        id: extra-vars
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXTRA_VARS="$(jq -cn \
+            --arg dns "${DNS_SERVER}" \
+            '{dns_server: $dns, bare_metal_services: true}')"
+          echo "json=${EXTRA_VARS}" >> "$GITHUB_OUTPUT"
+
+      - name: Install grpcurl
+        uses: ./.github/actions/install-grpcurl
+
+      - name: Make grpcurl available to infrastructure prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          grpcurl_path="$(command -v grpcurl)"
+          if [[ "$grpcurl_path" != /usr/local/bin/grpcurl ]]; then
+            sudo install --mode=0755 "$grpcurl_path" /usr/local/bin/grpcurl
+          fi
+          sudo /usr/local/bin/grpcurl --version
+
+      - name: Install prerequisites and cache images
+        if: ${{ env.REUSE_LAB != 'true' }}
+        shell: bash
+        timeout-minutes: 60
+        env:
+          EXTRA_VARS: ${{ steps.extra-vars.outputs.json }}
+        run: make setup-infra INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" EXTRA_VARS="${EXTRA_VARS}"
+
+      - name: Deploy Netris lab
+        if: ${{ env.REUSE_LAB != 'true' }}
+        shell: bash
+        timeout-minutes: 120
+        env:
+          EXTRA_VARS: ${{ steps.extra-vars.outputs.json }}
+        run: make deploy-infra INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" EXTRA_VARS="${EXTRA_VARS}"
+
+      - name: Deploy OCP from snapshot
+        if: ${{ env.REUSE_LAB != 'true' }}
+        shell: bash
+        timeout-minutes: 120
+        env:
+          EXTRA_VARS: ${{ steps.extra-vars.outputs.json }}
+        run: make deploy-ocp INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" EXTRA_VARS="${EXTRA_VARS}"
+
+      - name: Prepare OSAC checkout
+        if: ${{ env.REUSE_LAB != 'true' }}
+        shell: bash
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # OSAC_MONO_DIR is where the Makefile's test targets run pytest.
+          osac_dir="${OSAC_MONO_DIR:-/opt/osac}"
+          if [[ ! -d "${osac_dir}/.git" ]]; then
+            git clone "https://github.com/${OSAC_REPO}.git" "${osac_dir}"
+          fi
+          git -C "${osac_dir}" remote set-url origin "https://github.com/${OSAC_REPO}.git"
+          git -C "${osac_dir}" fetch --prune origin
+          # prep-osac rewrites values/full-ci/infra.yaml in place, so the tree
+          # is dirty from the previous run. Reset rather than fail the fetch.
+          git -C "${osac_dir}" reset --hard "origin/${OSAC_BRANCH}"
+          git -C "${osac_dir}" clean -fdq
+          git -C "${osac_dir}" log --oneline -1
+
+      - name: Deploy OSAC
+        if: ${{ env.REUSE_LAB != 'true' }}
+        shell: bash
+        timeout-minutes: 120
+        env:
+          EXTRA_VARS: ${{ steps.extra-vars.outputs.json }}
+        run: make deploy-osac INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" EXTRA_VARS="${EXTRA_VARS}"
+
+      - name: Set up Netris test prerequisites
+        shell: bash
+        timeout-minutes: 90
+        env:
+          EXTRA_VARS: ${{ steps.extra-vars.outputs.json }}
+        run: make prepare-suite INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" EXTRA_VARS="${EXTRA_VARS}"
+
+      - name: Run the full E2E suite
+        id: full
+        continue-on-error: true
+        timeout-minutes: ${{ inputs.test-timeout-minutes || 600 }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          # TEST is forwarded only when set: an empty -k would deselect nothing
+          # but still perturb the target's own filter expression.
+          if [[ -n "${TEST_FILTER}" ]]; then
+            make run-tests INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" TEST_SUITE=full TEST="${TEST_FILTER}"
+          else
+            make run-tests INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" TEST_SUITE=full
+          fi
+
+      - name: Run the networking suites that test-full excludes
+        id: extra
+        continue-on-error: true
+        timeout-minutes: 300
+        shell: bash
+        run: |
+          set -uo pipefail
+          # Go through run-tests, not `make test-<target>` directly: run-tests
+          # sources .env.infra into the environment, which every test target
+          # needs, and applies the suite contract when one exists.
+          #
+          # Each target is independent and most use -x, so run them all and
+          # report at the end: one early failure must not hide the others.
+          rc=0
+          for target in ${EXTRA_TEST_TARGETS}; do
+            echo "::group::test-${target}"
+            if make run-tests INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" TEST_SUITE="${target}"; then
+              echo "test-${target}: PASS"
+            else
+              status=$?
+              echo "::warning::test-${target} failed with exit ${status}"
+              rc=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "${rc}"
+
+      - name: Gather diagnostics
+        if: always()
+        shell: bash
+        timeout-minutes: 15
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          make gather-infra INFRA=netris || true
+          make gather-suite INFRA=netris DEPLOY_SUITE="${DEPLOY_SUITE}" || true
+
+      - name: Upload reports and logs
+        if: always()
+        uses: ./.github/actions/upload-artifacts
+        with:
+          artifact-name: netris-full-regression-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Report suite results
+        if: always()
+        shell: bash
+        env:
+          FULL_OUTCOME: ${{ steps.full.outcome }}
+          EXTRA_OUTCOME: ${{ steps.extra.outcome }}
+        run: |
+          set -uo pipefail
+          {
+            echo "### Netris full regression"
+            echo ""
+            echo "| Stage | Result |"
+            echo "| --- | --- |"
+            echo "| TEST_SUITE=full | ${FULL_OUTCOME} |"
+            echo "| ${EXTRA_TEST_TARGETS:-(none)} | ${EXTRA_OUTCOME} |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+          # continue-on-error above kept both suites running; fail the job here
+          # so a red run is still red.
+          if [[ "${FULL_OUTCOME}" != "success" || "${EXTRA_OUTCOME}" != "success" ]]; then
+            echo "::error::One or more Netris suites failed."
+            exit 1
+          fi
