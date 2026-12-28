@@ -309,6 +309,10 @@
     VALUE: "{{ item.value }}"
   loop:
     - { deployment: fulfillment-grpc-server, flag: --grpc-authn-trusted-token-issuers, value: "{{ _ingress_issuer }}" }
+    # Must move with --grpc-authn-trusted-token-issuers above: the server
+    # rejects startup with "controller OAuth issuer must be one of the
+    # trusted token issuers" while this still holds the portless URL.
+    - { deployment: fulfillment-grpc-server, flag: --controller-oauth-issuer, value: "{{ _ingress_issuer }}" }
     - { deployment: fulfillment-grpc-server, flag: --vault-keycloak-issuer-url, value: "{{ _ingress_issuer }}" }
     - { deployment: fulfillment-controller, flag: --auth-issuer-url, value: "{{ _ingress_issuer }}" }
     - { deployment: fulfillment-controller, flag: --idp-url, value: "{{ _ingress_keycloak_base }}" }
