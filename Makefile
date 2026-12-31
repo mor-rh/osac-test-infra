@@ -155,6 +155,68 @@ test-references:
 	mkdir -p $(REPORTS_DIR)
 	cd $(OSAC_MONO_DIR) && uv run pytest tests/e2e/references/ -v $(if $(TEST),-k "$(TEST)") --junitxml=$(abspath $(REPORTS_DIR))/references.xml
 
+# ─── Profile cycle targets ──────────────────────────────────────────
+#
+# One target per OSAC installer profile, so .github/workflows/
+# e2e-netris-lab-cycle.yml can walk the persistent lab through every profile
+# and cover every test the lab can execute. Each test belongs to exactly one
+# profile: the one whose configuration it needs. Membership is not a
+# preference -- on the wrong profile these tests fail or skip with a message
+# naming the setting they need.
+
+# full-ci: everything except the sets below. test-full already ignores the
+# dedicated networking suites, so add back the two that full-ci can run.
+test-profile-full:
+	mkdir -p $(REPORTS_DIR)
+	@rc=0; \
+	$(MAKE) test-full || rc=$$?; \
+	$(MAKE) test-vmaas || rc=$$?; \
+	$(MAKE) test-stretched || rc=$$?; \
+	exit $$rc
+
+# vmaas-ci: the only profile with bmaas/caas/maas off and the CSI install
+# switch on. test_disabled_services asserts BareMetalInstances is Unavailable.
+PROFILE_VMAAS_TESTS = \
+	tests/e2e/vmaas/sanity/test_disabled_services.py \
+	tests/e2e/vmaas/sanity/test_csi_driver_install.py
+test-profile-vmaas:
+	mkdir -p $(REPORTS_DIR)
+	cd $(OSAC_MONO_DIR) && uv run pytest $(PROFILE_VMAAS_TESTS) \
+		-n 0 -v --tb=short $(if $(TEST),-k "$(TEST)") \
+		--junitxml=$(abspath $(REPORTS_DIR))/profile-vmaas.xml
+
+# caas-ci: ships no netris.yaml, so the EVPN overlay is not layered and
+# global.networking.provisioningEnabled stays false. These tests skip or error
+# whenever provider networking is on.
+PROFILE_CAAS_TESTS = \
+	tests/e2e/vmaas/sanity/test_networking_disabled.py \
+	tests/e2e/vmaas/regression/lifecycle/test_vm_lifecycle.py \
+	tests/e2e/references/test_networking_references.py
+PROFILE_CAAS_FILTER = test_networking_disabled or \
+	test_catalog_vm_stop_start_restart_and_delete or \
+	test_disabled_external_ip_reference_stores_nothing or \
+	test_external_ip_create_is_rejected_without_provider_networking
+test-profile-caas:
+	mkdir -p $(REPORTS_DIR)
+	cd $(OSAC_MONO_DIR) && uv run pytest $(PROFILE_CAAS_TESTS) \
+		-n 0 -v --tb=short -k "$(PROFILE_CAAS_FILTER)" \
+		--junitxml=$(abspath $(REPORTS_DIR))/profile-caas.xml
+
+# bmaas-ci: the only profile with k8sManager: "". cudn_evpn rejects the
+# PROTOCOL_ICMP rules the BMaaS networking suite creates, so on any other
+# profile test_02_create_tenant_networks fails and the rest of the module
+# skips behind it.
+test-profile-bmaas:
+	mkdir -p $(REPORTS_DIR)
+	@rc=0; \
+	cd $(OSAC_MONO_DIR) && uv run pytest tests/e2e/networking/bmaas/ \
+		-n 0 -v --tb=short \
+		--junitxml=$(abspath $(REPORTS_DIR))/profile-bmaas-networking.xml || rc=$$?; \
+	cd $(OSAC_MONO_DIR) && uv run pytest tests/e2e/bmaas/ \
+		-n 0 -v --tb=short \
+		--junitxml=$(abspath $(REPORTS_DIR))/profile-bmaas-suite.xml || rc=$$?; \
+	exit $$rc
+
 # ─── Infrastructure orchestration ───────────────────────────────────
 
 ifneq ($(origin SUITE),undefined)

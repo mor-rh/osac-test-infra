@@ -1,0 +1,155 @@
+---
+name: E2E Netris Lab Profile
+
+# Reusable: deploy one OSAC profile onto the persistent Netris lab and run the
+# tests that profile can run. The lab's OCP cluster is NOT rebuilt -- only the
+# OSAC Helm release is replaced -- so a profile switch costs minutes, not hours.
+# That is what lets the caller walk all four profiles in a single night.
+#
+# Deliberately no actions/checkout in the lab job. The lab's working copy at
+# lab-repo-dir holds files git never sees -- infra/netris/.env.infra, config,
+# license.key, license.zip are all gitignored -- and a runner-workspace
+# checkout would be a different directory without any of them. The job updates
+# the existing working copy with fetch + checkout instead, which leaves
+# untracked and ignored files alone. Never add `git clean` here.
+
+permissions:
+  contents: read
+
+on:
+  workflow_call:
+    inputs:
+      deploy-suite:
+        description: "DEPLOY_SUITE: full, vmaas, caas or bmaas"
+        required: true
+        type: string
+      test-suite:
+        description: "TEST_SUITE: the make test-<name> target to run"
+        required: true
+        type: string
+      runner-label:
+        description: "Self-hosted runner label of the lab host"
+        required: false
+        type: string
+        default: "osac-netris-lab"
+      lab-repo-dir:
+        description: "osac-test-infra working copy on the lab, with its credentials"
+        required: false
+        type: string
+        default: "/root/osac-test-infra"
+      lab-mono-dir:
+        description: "osac mono-repo working copy on the lab; holds tests/e2e"
+        required: false
+        type: string
+        default: "/opt/osac"
+      osac-ref:
+        description: "Mono-repo ref to test; empty keeps the lab's checkout"
+        required: false
+        type: string
+        default: ""
+      timeout-minutes:
+        description: "Job timeout"
+        required: false
+        type: number
+        default: 360
+
+jobs:
+  profile:
+    name: "${{ inputs.deploy-suite }} / ${{ inputs.test-suite }}"
+    runs-on: ["self-hosted", "${{ inputs.runner-label }}"]
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.lab-repo-dir }}
+    env:
+      # Every value reaches the shell through the environment, never through
+      # ${{ }} interpolation inside a run block.
+      DEPLOY_SUITE: ${{ inputs.deploy-suite }}
+      TEST_SUITE: ${{ inputs.test-suite }}
+      OSAC_REF: ${{ inputs.osac-ref }}
+      OSAC_MONO_DIR: ${{ inputs.lab-mono-dir }}
+      TEST_INFRA_SHA: ${{ github.sha }}
+      # Fetch from whichever repository triggered the run, so the lab does
+      # not need a remote for it. The lab's origin is upstream; this workflow
+      # may well be running from a fork.
+      TEST_INFRA_URL: ${{ github.server_url }}/${{ github.repository }}
+      INFRA: netris
+    steps:
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          case "$DEPLOY_SUITE" in
+            full|vmaas|caas|bmaas) ;;
+            *) echo "::error::unsupported deploy-suite: $DEPLOY_SUITE"; exit 1 ;;
+          esac
+          case "$TEST_SUITE" in
+            profile-full|profile-vmaas|profile-caas|profile-bmaas) ;;
+            *) echo "::error::unsupported test-suite: $TEST_SUITE"; exit 1 ;;
+          esac
+          if [ -n "$OSAC_REF" ]; then
+            printf '%s' "$OSAC_REF" | grep -Eq '^[A-Za-z0-9._/-]{1,100}$' || {
+              echo "::error::osac-ref must match ^[A-Za-z0-9._/-]{1,100}$"
+              exit 1
+            }
+          fi
+          test -f infra/netris/.env.infra || {
+            echo "::error::no infra/netris/.env.infra in $PWD -- this job must"
+            echo "::error::run on the lab host against its own working copy"
+            exit 1
+          }
+
+      - name: Update the lab's osac-test-infra working copy
+        run: |
+          set -euo pipefail
+          # No clean: .env.infra, config and the Netris licences are ignored
+          # files that live only here.
+          git fetch --quiet "$TEST_INFRA_URL" "$TEST_INFRA_SHA"
+          git checkout --quiet --detach FETCH_HEAD
+          git --no-pager log --oneline -1
+
+      - name: Select the mono-repo commit under test
+        run: |
+          set -euo pipefail
+          cd "$OSAC_MONO_DIR"
+          if [ -n "$OSAC_REF" ]; then
+            git fetch --quiet --tags origin
+            git checkout --quiet --detach "$OSAC_REF"
+          fi
+          echo "OSAC_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          git --no-pager log --oneline -1
+
+      - name: Deploy OSAC with this profile
+        run: make deploy-osac INFRA="$INFRA" DEPLOY_SUITE="$DEPLOY_SUITE"
+
+      - name: Prepare the suite
+        run: make prepare-suite INFRA="$INFRA" DEPLOY_SUITE="$DEPLOY_SUITE"
+
+      - name: Run the tests
+        id: tests
+        continue-on-error: true
+        run: |
+          make run-tests INFRA="$INFRA" \
+            DEPLOY_SUITE="$DEPLOY_SUITE" TEST_SUITE="$TEST_SUITE"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: results-${{ inputs.deploy-suite }}
+          path: |
+            ${{ inputs.lab-repo-dir }}/reports/*.xml
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Report the profile outcome
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            printf '- `%s` / `%s`: tests **%s**, osac `%s`\n' \
+              "$DEPLOY_SUITE" "$TEST_SUITE" \
+              "${{ steps.tests.outcome }}" "${OSAC_SHA:-unknown}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          # Surface a red job when the tests failed; the cycle still carries
+          # on, because the caller chains the next profile with if: always().
+          [ "${{ steps.tests.outcome }}" = "success" ]
